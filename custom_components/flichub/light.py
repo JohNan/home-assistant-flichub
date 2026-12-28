@@ -11,6 +11,7 @@ from pyflichub.twist_controller import RateDetentController
 
 from . import FlicHubEntryData
 from .const import CONF_DEADBAND_ENTER, CONF_DEADBAND_EXIT
+from .const import CONF_DIAL_MODE_PREFIX, DIAL_MODE_DIRECT, DIAL_MODE_JOYSTICK
 from .const import DOMAIN, DATA_BUTTONS, DATA_HUB, DATA_VIRTUAL_DEVICES, get_button_by_id
 from .const import EVENT_VIRTUAL_DEVICE_UPDATE, EVENT_DATA_META_DATA, EVENT_DATA_VALUES
 from .entity import FlicHubButtonEntity
@@ -81,8 +82,31 @@ async def async_setup_entry(hass: HomeAssistant, entry, async_add_devices):
     )
 
 
+def _clamp01(x: float) -> float:
+    """Clamp a value to the 0.0-1.0 range."""
+    if x < 0.0:
+        return 0.0
+    if x > 1.0:
+        return 1.0
+    return x
+
+
 class FlicHubVirtualLight(FlicHubButtonEntity, LightEntity):
-    """Flic Hub Virtual Light class."""
+    """Flic Hub Virtual Light class.
+
+    Supports two independently-selectable dial control modes, set per
+    virtual device via the integration's options flow (key
+    "Twist dial mode: <virtual_device_id> [<button_bdaddr>]"):
+
+    - "direct" (default): the Twist's raw rotation value (a float 0.0-1.0)
+      is applied to brightness immediately and proportionally, with no
+      ramping or centering - turning the dial to a given position always
+      yields the same brightness, like a normal rotary dimmer.
+    - "joystick": the original upstream behavior. Raw values are fed
+      through a RateDetentController, which tracks a "center" point and
+      ramps brightness up/down at a speed based on how far you've turned
+      away from center - closer to a video-game analog stick than a dial.
+    """
 
     _attr_has_entity_name = True
     _attr_color_mode = ColorMode.HS
@@ -102,19 +126,29 @@ class FlicHubVirtualLight(FlicHubButtonEntity, LightEntity):
         self._brightness = 255
         self._hs_color = None
         self._color_temp = None
-        self._brightness_controller = RateDetentController(
-            cfg={
-                "minOutPct": 0,
-                "maxOutPct": 100,
-                "deadbandEnter": config_entry.options.get(CONF_DEADBAND_ENTER, 2),
-                "deadbandExit": config_entry.options.get(CONF_DEADBAND_EXIT, 5),
-            },
-            on_change_callback=self._on_brightness_change,
-            loop=hass.loop
-        )
+
+        # Per-device dial mode (see class docstring). Keyed on
+        # (button bdaddr, virtual_device_id) to stay collision-proof even if
+        # two different Twists' virtual devices happen to share a name -
+        # this must exactly match the key format built in config_flow.py.
+        dial_mode_key = f"{CONF_DIAL_MODE_PREFIX}{virtual_device_id} [{self.button.bdaddr}]"
+        self._dial_mode = config_entry.options.get(dial_mode_key, DIAL_MODE_DIRECT)
+
+        self._brightness_controller = None
+        if self._dial_mode == DIAL_MODE_JOYSTICK:
+            self._brightness_controller = RateDetentController(
+                cfg={
+                    "minOutPct": 0,
+                    "maxOutPct": 100,
+                    "deadbandEnter": config_entry.options.get(CONF_DEADBAND_ENTER, 2),
+                    "deadbandExit": config_entry.options.get(CONF_DEADBAND_EXIT, 5),
+                },
+                on_change_callback=self._on_brightness_change,
+                loop=hass.loop
+            )
 
     def _on_brightness_change(self, new_brightness_pct: int) -> None:
-        """Handle smoothed brightness changes from the RateDetentController."""
+        """Handle smoothed brightness changes from the RateDetentController (joystick mode only)."""
         self._brightness = int((new_brightness_pct / 100.0) * 255)
         self._is_on = self._brightness > 0
         self.schedule_update_ha_state()
@@ -144,10 +178,14 @@ class FlicHubVirtualLight(FlicHubButtonEntity, LightEntity):
 
         values = event.data.get(EVENT_DATA_VALUES, {})
 
-        # The values themselves are always floating point numbers between 0 and 1
-        # Extract and convert values
+        # The values themselves are always floating point numbers between 0 and 1.
         if "brightness" in values:
-            self._brightness_controller.update_raw(values["brightness"] * 100)
+            if self._dial_mode == DIAL_MODE_JOYSTICK and self._brightness_controller:
+                self._brightness_controller.update_raw(values["brightness"] * 100)
+            else:
+                # Direct mapping: apply immediately and proportionally, no smoothing/ramping.
+                self._brightness = int(round(_clamp01(values["brightness"]) * 255))
+                self._is_on = self._brightness > 0
 
         if "hue" in values and "saturation" in values:
             self._hs_color = (values["hue"] * 360, values["saturation"] * 100)
@@ -191,11 +229,13 @@ class FlicHubVirtualLight(FlicHubButtonEntity, LightEntity):
         if "brightness" in kwargs:
             values["brightness"] = kwargs["brightness"] / 255.0
             self._brightness = kwargs["brightness"]
-            self._brightness_controller.actual_out_pct = values["brightness"] * 100
+            if self._brightness_controller:
+                self._brightness_controller.actual_out_pct = values["brightness"] * 100
         else:
             values["brightness"] = self._brightness / 255.0 if self._brightness else 1.0
             self._brightness = self._brightness if self._brightness else 255
-            self._brightness_controller.actual_out_pct = values["brightness"] * 100
+            if self._brightness_controller:
+                self._brightness_controller.actual_out_pct = values["brightness"] * 100
 
         if "hs_color" in kwargs:
             values["hue"] = kwargs["hs_color"][0] / 360.0
@@ -216,6 +256,7 @@ class FlicHubVirtualLight(FlicHubButtonEntity, LightEntity):
         client = self.coordinator.hass.data[DOMAIN][self.config_entry.entry_id].client
         values = {"brightness": 0.0}
         self._is_on = False
-        self._brightness_controller.actual_out_pct = 0.0
+        if self._brightness_controller:
+            self._brightness_controller.actual_out_pct = 0.0
         client.send_virtual_device_update_state("Light", self._virtual_device_id, values)
         self.async_write_ha_state()
